@@ -39,7 +39,6 @@ user_behavior.log
 | `datagen_local.py` | 读取 `user_behavior.log` 并发写入 Kafka |
 | `flink-user_behavior-local.sql` | 本地版 Flink SQL：建表 + 3 个指标作业 |
 | `start-jobs.ps1` | 一键提交 3 个作业（容器重启后恢复用） |
-| `用户行为数据实时分析.md` | 原始教程 + 本地 Docker 版运行说明（第 6 章） |
 
 ## 快速开始
 
@@ -98,7 +97,7 @@ powershell -ExecutionPolicy Bypass -File .\start-jobs.ps1
 
 ## 相对原始教程的改动
 
-原始教程是「多台机器 + 固定 IP」的部署方式（见 `用户行为数据实时分析.md` 第 1–5 章）。本项目改成单机 Docker，改动如下：
+原始教程是「多台机器 + 固定 IP」的部署方式，本项目改成单机 Docker，改动如下：
 
 ### 部署与连接
 
@@ -132,7 +131,7 @@ powershell -ExecutionPolicy Bypass -File .\start-jobs.ps1
 | 改动 | 原因 |
 | --- | --- |
 | 新增 `start-jobs.ps1` | Flink 作业不持久化，容器重启后需要重新提交；脚本做了容器检查、防重复提交、提交后校验 |
-| Kibana 的索引模式、可视化、看板改为用 Saved Objects API 创建 | 避免手工在 UI 里点，同时把踩到的格式坑记录下来（见 `用户行为数据实时分析.md` 第 6.5 节） |
+| Kibana 的索引模式、可视化、看板改为用 Saved Objects API 创建 | 避免手工在 UI 里点，格式要点见「注意事项」 |
 | 看板保存默认时间范围为 2017 全年 | 数据是 2017 年的，直接打开看板即可看到图，无需手调时间 |
 
 原教程里未修改的 `datagen.py`、`flink-user_behavior.sql` 已被移除，仓库里只保留实际使用的本地版文件。
@@ -151,7 +150,13 @@ foreach ($i in @('buy_cnt_per_hour','cumulative_uv','top_category')) { Invoke-Re
 原始数据没有时间字段，而 Kibana 仪表板默认带时间过滤，索引模式必须指定 `timeFieldName`，否则图表会显示 "No results found"。
 该字段由 Flink 写入，ES 动态映射自动识别为 `date`，所以重跑作业、重建索引后看板依然正常。
 
-Kibana 侧建索引模式、建可视化、建看板时还有几个坑（`indexRefName` + `references`、`panelRefName`、text 字段要用 `.keyword`、索引模式字段需含 `scripted`/`count`），详见 `用户行为数据实时分析.md` 第 6 章。
+Kibana 侧手工建对象时容易踩的几个坑：
+
+- `cumulative_uv.time_str`、`top_category.category_name` 会被动态映射成 text，聚合/排序要用 `.keyword` 子字段
+- 用 API 建可视化时，`searchSourceJSON` 必须用 `indexRefName`，并在 saved object 顶层写 `references` 关联索引模式
+- 看板的 `panelsJSON` 里每个面板要用 `panelRefName`，同时看板顶层要有 `references` 数组，否则面板加载不到可视化、显示空白
+- 索引模式的 `fields` 需包含 `scripted` / `count` 属性（从 `/api/index_patterns/_fields_for_wildcard` 取到字段后要补齐）
+- 面板上的 "not yet accessible" 是无障碍标签；柱状图/折线图用 SVG（`rect`/`path`）渲染、`canvas` 为 0 也属正常，都不能作为"没渲染"的判断依据
 
 ## 数据来源与参考
 
