@@ -1,8 +1,21 @@
 # 淘宝用户行为实时分析（Flink SQL + Kafka + Elasticsearch + Kibana）
 
-只用 Flink SQL 就完成一条实时报表链路：Kafka 里的淘宝用户行为数据，经 Flink 实时聚合后写入 Elasticsearch，最后用 Kibana 出图。
+只用 Flink SQL 完成一条完整的实时报表链路：Kafka 中的淘宝用户行为数据经 Flink 滚动窗口实时聚合，写入 Elasticsearch，再由 Kibana 渲染成三张图表 —— 每小时成交量、每 10 分钟累计 UV、商品类目销量排行。
 
-整套环境用 Docker Compose 单机拉起，不依赖任何外部集群。
+整套环境基于 Docker Compose 单机运行，包含 ZooKeeper、Kafka、MySQL（类目维表）、Elasticsearch、Kibana 与 Flink（jobmanager + taskmanager）共 7 个容器，克隆后按 README 三步即可跑通。
+
+```
+user_behavior.log
+      │  datagen_local.py（并发写入）
+      ▼
+   Kafka: user_behavior
+      │  Flink SQL（3 个流作业）
+      ├──▶ buy_cnt_per_hour   每小时成交量
+      ├──▶ cumulative_uv      每 10 分钟累计 UV
+      └──▶ top_category       类目销量排行（关联 MySQL 维表）
+      ▼
+ Elasticsearch 7.6.2 ──▶ Kibana 7.6.2 看板
+```
 
 ## 技术栈
 
@@ -75,28 +88,70 @@ powershell -ExecutionPolicy Bypass -File .\start-jobs.ps1
 
 ## 三个实时指标
 
-| 指标 | 结果索引 | 说明 |
+| 指标 | 结果索引 | 计算方式 |
 | --- | --- | --- |
-| 每小时成交量 | `buy_cnt_per_hour` | `behavior = 'buy'` 按小时滚动窗口计数 |
+| 每小时成交量 | `buy_cnt_per_hour` | `behavior = 'buy'`，按小时滚动窗口计数 |
 | 每 10 分钟累计 UV | `cumulative_uv` | 按 10 分钟粒度累计去重用户数 |
-| 类目销量排行 | `top_category` | 关联 MySQL 维表得到一级类目，统计销量 |
+| 类目销量排行 | `top_category` | 关联 MySQL 维表得到一级类目，统计各类目销量 |
 
-对应 Kibana 里的三个图表：每小时成交量（柱状图）、累计UV趋势（折线图）、类目销量排行（条形图）。
+实测用 100 万条 Kafka 数据跑完，三个索引分别为 7 / 44 / 9 条结果，Kibana 对应三张图：每小时成交量（柱状图）、累计UV趋势（折线图）、类目销量排行（条形图）。
+
+## 相对原始教程的改动
+
+原始教程是「多台机器 + 固定 IP」的部署方式（见 `用户行为数据实时分析.md` 第 1–5 章）。本项目改成单机 Docker，改动如下：
+
+### 部署与连接
+
+| 改动 | 原因 |
+| --- | --- |
+| 7 个组件全部放进 `docker-compose.yml`，不再手装 | 一条命令拉起，环境可复现 |
+| 连接地址改为容器网络名：`kafka:29092`、`elasticsearch:9200`、`mysql:3306` | 容器之间通过服务名互通，不依赖宿主机 IP |
+| Kafka 双监听器：容器内 `kafka:29092`、宿主机 `127.0.0.1:9092` | 生成器在宿主机跑，Flink 在容器内跑，两边都能连 |
+
+### Flink SQL
+
+| 改动 | 原因 |
+| --- | --- |
+| MySQL 驱动类改为 `com.mysql.cj.jdbc.Driver` | 使用 mysql-connector-java 8.0.11 |
+| 开启 `table.exec.state.ttl = '1h'` | 无界聚合的状态默认一直保留，加 TTL 避免状态无限增长 |
+| 维表 lookup 缓存上限 5000 → 10000 | 维表实际 5009 行，原值会把最后 9 行刷掉 |
+| **三个结果表都增加常量列 `event_time`** | 见「注意事项」，没有它 Kibana 图表会全部显示 No results found |
+
+### 数据生成器
+
+`datagen_local.py` 在原版基础上改了三处：
+
+| 改动 | 原因 |
+| --- | --- |
+| Kafka 地址改为 `127.0.0.1:9092` | 在宿主机运行 |
+| `ts` 保留 `2017-01-01T00:00:00Z` 这种带 `Z` 的 ISO 写法，时区按 UTC+8 显式换算 | Flink 1.10 的 json format 按 ISO instant 解析 `TIMESTAMP(3)`，缺 `Z` 会报 `DateTimeParseException: index 19`；显式换算也不依赖运行机器的本地时区 |
+| 支持第二个/第三个参数：最多读取行数、跳过行数 | 便于先小样本验证链路 |
+
+### 运维与可视化
+
+| 改动 | 原因 |
+| --- | --- |
+| 新增 `start-jobs.ps1` | Flink 作业不持久化，容器重启后需要重新提交；脚本做了容器检查、防重复提交、提交后校验 |
+| Kibana 的索引模式、可视化、看板改为用 Saved Objects API 创建 | 避免手工在 UI 里点，同时把踩到的格式坑记录下来（见 `用户行为数据实时分析.md` 第 6.5 节） |
+| 看板保存默认时间范围为 2017 全年 | 数据是 2017 年的，直接打开看板即可看到图，无需手调时间 |
+
+原教程里未修改的 `datagen.py`、`flink-user_behavior.sql` 已被移除，仓库里只保留实际使用的本地版文件。
 
 ## 注意事项
 
-**Flink 1.10 不支持 DDL 主键**，`upsert` 实际是追加写，同一类目/时间段会不断产生新文档。
-所以重跑作业前先删掉三个索引：
+**Flink 1.10 不支持 DDL 主键**，`upsert` 实际是追加写，同一类目/时间段会不断产生新文档。所以重跑作业前先删掉三个索引：
 
 ```powershell
 foreach ($i in @('buy_cnt_per_hour','cumulative_uv','top_category')) { Invoke-RestMethod -Method Delete "http://localhost:9200/$i" }
 ```
 
+源表配了 `earliest-offset`，Kafka 里的数据会从头重放，删索引后重跑即可得到干净结果。
+
 **结果表都带一个常量列 `event_time`**（`'2017-01-01T00:00:00.000Z'`）。
 原始数据没有时间字段，而 Kibana 仪表板默认带时间过滤，索引模式必须指定 `timeFieldName`，否则图表会显示 "No results found"。
+该字段由 Flink 写入，ES 动态映射自动识别为 `date`，所以重跑作业、重建索引后看板依然正常。
 
-Kibana 侧建索引模式、建可视化、建看板时还有几个坑（`indexRefName` + `references`、`panelRefName`、text 字段要用 `.keyword` 等），
-详见 `用户行为数据实时分析.md` 第 6 章。
+Kibana 侧建索引模式、建可视化、建看板时还有几个坑（`indexRefName` + `references`、`panelRefName`、text 字段要用 `.keyword`、索引模式字段需含 `scripted`/`count`），详见 `用户行为数据实时分析.md` 第 6 章。
 
 ## 数据来源与参考
 
