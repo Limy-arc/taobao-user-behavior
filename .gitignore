@@ -1,0 +1,17 @@
+# 原始数据集（约 350MB），按 README 说明自行下载后放在项目根目录
+user_behavior.log
+
+# 日志
+*.log
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# IDE / 系统
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
